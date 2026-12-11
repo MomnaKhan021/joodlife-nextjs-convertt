@@ -1998,3 +1998,123 @@ Order: ${orderLink}`;
     }
   }
 }
+
+/**
+ * A PARTIAL refund on an order that otherwise goes ahead (e.g. 1 of 2 pens).
+ *   - the customer: how much was refunded, for what, and that the rest of
+ *     the order is unaffected;
+ *   - the team (ORDER_NOTIFY_EMAIL): who refunded what, with a link.
+ * Fire-and-forget by callers; never throws.
+ */
+export async function sendOrderPartialRefundEmail(
+  payload: Payload,
+  opts: {
+    email: string | null | undefined;
+    name?: string | null;
+    orderNumber: string;
+    orderId?: number | string | null;
+    /** GBP refunded by this refund. */
+    amount: number;
+    /** GBP refunded on the order so far, this refund included. */
+    refundedSoFar: number;
+    orderTotal: number;
+    items?: Array<{ title?: unknown; dose?: unknown; quantity?: unknown }> | null;
+    reason?: string | null;
+    actor?: string | null;
+  },
+): Promise<void> {
+  const url = siteUrl();
+  const waLink = "https://wa.me/447756099075";
+  const gbp = (n: number) =>
+    new Intl.NumberFormat("en-GB", { style: "currency", currency: "GBP" }).format(n);
+  const firstName = String(opts.name ?? "").trim().split(/\s+/)[0] || "there";
+  const amount = Number(opts.amount) || 0;
+  const itemLines = (Array.isArray(opts.items) ? opts.items : [])
+    .map((it) => {
+      const t = String(it?.title ?? "Item");
+      const d = it?.dose ? ` (${String(it.dose)})` : "";
+      const q = Math.max(1, Number(it?.quantity) || 1);
+      return `${t}${d} × ${q}`;
+    })
+    .filter(Boolean);
+  const itemsHtml = itemLines.length
+    ? `<ul style="margin:0 0 16px;padding:0 0 0 18px;font-size:14px;line-height:22px;color:${BRAND}">${itemLines
+        .map((l) => `<li>${escapeHtml(l)}</li>`)
+        .join("")}</ul>`
+    : "";
+
+  // Customer
+  const email = String(opts.email ?? "").trim();
+  if (email) {
+    const html = emailShell(
+      `<h1 style="font-size:22px;margin:0 0 10px;color:${BRAND}">We&rsquo;ve refunded ${gbp(amount)} on order ${escapeHtml(opts.orderNumber)}</h1>
+       <p style="font-size:14px;line-height:22px;margin:0 0 14px;color:${BRAND}">Hi ${escapeHtml(firstName)},</p>
+       <p style="font-size:14px;line-height:22px;margin:0 0 14px;color:${BRAND}">
+         We&rsquo;ve refunded <strong>${gbp(amount)}</strong> to your original payment method for order <strong>#${escapeHtml(opts.orderNumber)}</strong>${itemLines.length ? " for:" : "."}
+       </p>
+       ${itemsHtml}
+       <p style="font-size:14px;line-height:22px;margin:0 0 14px;color:${BRAND}">
+         The rest of your order is not affected. Refunds usually show on your statement within 5&ndash;10 working days, depending on your bank.
+       </p>
+       <p style="font-size:14px;line-height:22px;margin:0 0 18px;color:${BRAND}">
+         Any questions? Just reply to this email or message our team on WhatsApp.
+       </p>
+       ${btn(waLink, "Message Our Team on WhatsApp")}`,
+      { preheader: `${gbp(amount)} refunded on order ${opts.orderNumber}.` },
+    );
+    const text = `Hi ${firstName},
+
+We've refunded ${gbp(amount)} to your original payment method for order #${opts.orderNumber}${itemLines.length ? " for:\n" + itemLines.map((l) => `- ${l}`).join("\n") : "."}
+
+The rest of your order is not affected. Refunds usually show within 5-10 working days, depending on your bank.
+
+Any questions? Reply to this email or message us on WhatsApp: ${waLink}`;
+    try {
+      await payload.sendEmail({
+        to: email,
+        subject: `${gbp(amount)} refunded on order ${opts.orderNumber}`,
+        html,
+        text,
+      });
+    } catch (e) {
+      payload.logger?.error?.({ msg: "Partial refund email (customer) failed", e });
+    }
+  }
+
+  // Team
+  const adminTo = (
+    process.env.ORDER_NOTIFY_EMAIL ||
+    process.env.SEED_ADMIN_EMAIL ||
+    "hello@joodlife.com"
+  ).trim();
+  if (adminTo) {
+    const orderLink = opts.orderId != null ? `${url}/admin-tools/orders/${opts.orderId}` : `${url}/admin-tools/data-browser?type=orders`;
+    const soFar = `${gbp(opts.refundedSoFar)} of ${gbp(opts.orderTotal)} refunded so far`;
+    const adminHtml = emailShell(
+      `<h1 style="font-size:20px;margin:0 0 8px;color:${BRAND}">Order ${escapeHtml(opts.orderNumber)}: ${gbp(amount)} partially refunded</h1>
+       <p style="font-size:14px;line-height:22px;margin:0 0 14px;color:${BRAND}">
+         <strong>${escapeHtml(opts.name || "Customer")}</strong>${email ? ` (${escapeHtml(email)})` : ""}
+         &middot; ${escapeHtml(soFar)}${opts.actor ? `<br/>By ${escapeHtml(opts.actor)}` : ""}${opts.reason ? `<br/>Reason: ${escapeHtml(opts.reason)}` : ""}
+       </p>
+       ${itemsHtml}
+       <p style="font-size:13px;line-height:20px;margin:0 0 18px;color:${BRAND}">The order is still active. The customer has been emailed.</p>
+       ${btn(orderLink, "Open Order")}`,
+      { preheader: `Order ${opts.orderNumber}: ${gbp(amount)} partially refunded` },
+    );
+    const adminText = `Order ${opts.orderNumber}: ${gbp(amount)} partially refunded
+Customer: ${opts.name || "Customer"}${email ? ` (${email})` : ""}
+${soFar}${opts.actor ? `\nBy: ${opts.actor}` : ""}${opts.reason ? `\nReason: ${opts.reason}` : ""}
+${itemLines.map((l) => `- ${l}`).join("\n")}
+Order: ${orderLink}`;
+    try {
+      await payload.sendEmail({
+        to: adminTo,
+        subject: `Order ${opts.orderNumber} partially refunded — ${gbp(amount)}`,
+        html: adminHtml,
+        text: adminText,
+      });
+    } catch (e) {
+      payload.logger?.error?.({ msg: "Partial refund email (team) failed", e });
+    }
+  }
+}

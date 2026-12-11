@@ -63,10 +63,13 @@ export function toMinorUnits(amount: number): number {
  * @param path   e.g. "payment_intents" or "payment_intents/pi_123"
  * @param params flat form fields; nested keys use Stripe's bracket syntax,
  *               e.g. { "metadata[orderId]": "5", "automatic_payment_methods[enabled]": "true" }
+ * @param opts.idempotencyKey  sent as Stripe's Idempotency-Key, so a retried
+ *               or double-submitted request is applied only once.
  */
 export async function stripeRest<T = Record<string, unknown>>(
   path: string,
   params: Record<string, string | number | boolean | undefined>,
+  opts: { idempotencyKey?: string } = {},
 ): Promise<T> {
   const secret = process.env.STRIPE_SECRET_KEY;
   if (!secret) {
@@ -83,6 +86,7 @@ export async function stripeRest<T = Record<string, unknown>>(
       Authorization: `Bearer ${secret}`,
       "Content-Type": "application/x-www-form-urlencoded",
       "Stripe-Version": "2025-09-30.clover",
+      ...(opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : {}),
     },
     body: form.toString(),
   });

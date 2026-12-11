@@ -8,6 +8,9 @@ import { refreshAdminBadges } from "../../AdminShell";
 
 import { printLabels, printHtmlDocument, dispensingDate, composeMedicine, type LabelData } from "./dispensingLabel";
 import { orderNumberDisplay, supplyTypeOf, isRedFlagOrder } from "@/lib/orderTag";
+import { parseRefunds } from "@/lib/refunds";
+
+import RefundDialog, { type RefundResult } from "./RefundDialog";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -43,6 +46,10 @@ type OrderRow = {
   dispatch_note: string | null;
   stripe_payment_intent_id: string | null;
   admin_comments: unknown;
+  /** Running total refunded so far (GBP); partial refunds keep the order paid. */
+  refunded_amount?: number | string | null;
+  /** One entry per refund (lib/refunds.ts RefundEntry). */
+  refunds_json?: unknown;
   created_at: string | null;
   /** History-aware supply type from the server (record route). */
   is_reorder?: boolean | string | null;
@@ -166,12 +173,18 @@ function Card({ children, className = "" }: { children: React.ReactNode; classNa
   );
 }
 
-function PaidBadge({ status }: { status: string | null }) {
+function PaidBadge({ status, partlyRefunded }: { status: string | null; partlyRefunded?: boolean }) {
   const paid = status === "paid";
   return (
     <span className="inline-flex items-center gap-1.5 rounded-full bg-[#e3e3e3] px-2 py-0.5 text-[12px] font-medium text-[#142e2a]">
       <span className={`h-2 w-2 rounded-full ${paid ? "bg-[#142e2a]" : "bg-[#8a6116]"}`} />
-      {paid ? "Paid" : status === "refunded" ? "Refunded" : "Payment pending"}
+      {paid
+        ? partlyRefunded
+          ? "Partially refunded"
+          : "Paid"
+        : status === "refunded"
+          ? "Refunded"
+          : "Payment pending"}
     </span>
   );
 }
@@ -247,7 +260,7 @@ export default function OrderDetailClient({ id }: { id: string }) {
   const [comments, setComments] = useState<OrderComment[]>([]);
   const [commentInput, setCommentInput] = useState("");
   const [savingComment, setSavingComment] = useState(false);
-  const [refunding, setRefunding] = useState(false);
+  const [refundOpen, setRefundOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -381,29 +394,31 @@ export default function OrderDetailClient({ id }: { id: string }) {
     }
   }
 
-  async function refund() {
-    if (!order || refunding) return;
-    if (!window.confirm(`Refund ${order.order_number} in full? This cannot be undone.`)) return;
-    setRefunding(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/admin-tools/refund", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ orderId: order.id }),
-      });
-      const j = await res.json();
-      if (!res.ok || !j.ok) throw new Error(j?.error ?? "Refund failed");
-      setOrder({ ...order, payment_status: "refunded", status: "cancelled" });
-      setFulfilled(false);
-      setToast(j.viaStripe ? "Refunded via Stripe." : "Order marked refunded.");
-      void logEvent(j.viaStripe ? "Order refunded in full via Stripe." : "Order marked refunded.");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setRefunding(false);
+  // Called by the refund dialog once the server has refunded and recorded it.
+  function onRefunded(r: RefundResult) {
+    if (!order) return;
+    setRefundOpen(false);
+    setOrder({
+      ...order,
+      refunded_amount: r.refundedAmount,
+      refunds_json: [...parseRefunds(order.refunds_json), r.entry],
+      ...(r.refunded ? { payment_status: "refunded", status: "cancelled" } : {}),
+    });
+    if (r.refunded) setFulfilled(false);
+    const amt = gbp(r.amount);
+    const what = r.entry.items?.length
+      ? ` for ${r.entry.items.map((i) => `${i.quantity} × ${i.title}${i.dose ? ` (${i.dose})` : ""}`).join(", ")}`
+      : "";
+    const why = r.entry.reason ? ` Reason: ${r.entry.reason}.` : "";
+    const where = r.viaStripe ? " via Stripe" : "";
+    if (r.refunded) {
+      setToast(r.viaStripe ? "Refunded via Stripe." : "Order marked refunded.");
+      void logEvent(`Refunded ${amt}${where}${what} — order fully refunded and cancelled.${why}`);
+    } else {
+      setToast(`${amt} refunded${where}.`);
+      void logEvent(`Partial refund of ${amt}${where}${what}.${why}`);
     }
+    refreshAdminBadges();
   }
 
   function printOrder() {
@@ -538,6 +553,13 @@ export default function OrderDetailClient({ id }: { id: string }) {
   const total = num(order.total_amount);
   const paid = order.payment_status === "paid";
   const created = order.created_at;
+  const refundedAmount =
+    order.payment_status === "refunded" ? Math.max(num(order.refunded_amount), total) : num(order.refunded_amount);
+  const refundEntries = parseRefunds(order.refunds_json);
+  // Refunds made straight in the Stripe dashboard only move the running total.
+  const unlistedRefund = Math.round((refundedAmount - refundEntries.reduce((a, r) => a + num(r.amount), 0)) * 100) / 100;
+  const partlyRefunded = paid && refundedAmount > 0;
+  const canRefund = order.payment_status !== "refunded" && (paid || order.payment_method === "test" || !order.stripe_payment_intent_id);
 
   // A DPD dispatch label can only be printed for a live, payable order that
   // has a delivery address. Mirror the server-side guards so the button
@@ -563,6 +585,18 @@ export default function OrderDetailClient({ id }: { id: string }) {
 
   return (
     <main className="min-h-screen bg-[#f7f9f2] pb-16 font-ui text-[#142e2a]">
+      {refundOpen ? (
+        <RefundDialog
+          orderId={order.id}
+          orderNumber={orderNumberDisplay(order.order_number, order.id)}
+          itemsJson={order.items_json}
+          totalAmount={total}
+          refundedAmount={refundedAmount}
+          refundsJson={order.refunds_json}
+          onClose={() => setRefundOpen(false)}
+          onRefunded={onRefunded}
+        />
+      ) : null}
       {toast ? (
         <div className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-[8px] bg-[#142e2a] px-4 py-2.5 text-[13px] font-medium text-white shadow-[0_8px_24px_rgba(0,0,0,0.2)]">
           {toast}
@@ -603,7 +637,7 @@ export default function OrderDetailClient({ id }: { id: string }) {
                     Red flag
                   </span>
                 ) : null}
-                <PaidBadge status={order.payment_status} />
+                <PaidBadge status={order.payment_status} partlyRefunded={partlyRefunded} />
                 <FulfillBadge fulfilled={fulfilled} />
               </div>
               <p className="mt-1.5 text-[13px] text-[#616161]">
@@ -612,8 +646,8 @@ export default function OrderDetailClient({ id }: { id: string }) {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <HeaderBtn onClick={refund}>
-              {refunding ? "Refunding…" : "Refund"}
+            <HeaderBtn onClick={() => setRefundOpen(true)} disabled={!canRefund}>
+              {order.payment_status === "refunded" ? "Refunded" : "Refund"}
             </HeaderBtn>
             <Link
               href={`/admin-tools/edit/orders/${order.id}`}
@@ -751,7 +785,7 @@ export default function OrderDetailClient({ id }: { id: string }) {
             {/* Payment */}
             <Card>
               <div className="flex items-center gap-2 px-5 pt-4">
-                <PaidBadge status={order.payment_status} />
+                <PaidBadge status={order.payment_status} partlyRefunded={partlyRefunded} />
               </div>
               <div className="px-5 py-4">
                 <div className="rounded-[10px] border border-[#e1e3e5]">
@@ -767,9 +801,44 @@ export default function OrderDetailClient({ id }: { id: string }) {
                   <Row label="Total" value={gbp(total)} bold />
                 </div>
                 <div className="mt-3 flex items-center justify-between border-t border-[#e1e3e5] px-1 pt-3 text-[13px]">
-                  <span className="font-semibold">{paid ? "Paid" : "Amount due"}</span>
-                  <span className="font-semibold">{gbp(paid ? total : total)}</span>
+                  <span className="font-semibold">{paid || refundedAmount > 0 ? "Paid" : "Amount due"}</span>
+                  <span className="font-semibold">{gbp(total)}</span>
                 </div>
+                {refundedAmount > 0 ? (
+                  <>
+                    <div className="mt-2 flex items-center justify-between px-1 text-[13px] text-[#b42318]">
+                      <span>Refunded</span>
+                      <span>-{gbp(refundedAmount)}</span>
+                    </div>
+                    <div className="mt-2 flex items-center justify-between border-t border-[#e1e3e5] px-1 pt-2 text-[13px]">
+                      <span className="font-semibold">Net payment</span>
+                      <span className="font-semibold">{gbp(Math.max(0, total - refundedAmount))}</span>
+                    </div>
+                    <ul className="mt-3 flex flex-col gap-1.5">
+                      {refundEntries.map((r, i) => (
+                        <li key={i} className="rounded-[8px] bg-[#f7f9f2] px-3 py-2 text-[12px] text-[#303030]">
+                          <span className="font-semibold">{gbp(num(r.amount))}</span>
+                          {r.items?.length
+                            ? ` · ${r.items.map((it) => `${it.quantity} × ${it.title}${it.dose ? ` (${it.dose})` : ""}`).join(", ")}`
+                            : r.mode === "full"
+                              ? " · full refund"
+                              : " · custom amount"}
+                          {r.reason ? ` · ${r.reason}` : ""}
+                          <span className="block text-[11px] text-[#8a8a8a]">
+                            {fmtDateTime(r.at)}
+                            {r.by ? ` · ${r.by}` : ""}
+                            {r.viaStripe ? " · Stripe" : ""}
+                          </span>
+                        </li>
+                      ))}
+                      {unlistedRefund > 0.005 ? (
+                        <li className="rounded-[8px] bg-[#f7f9f2] px-3 py-2 text-[12px] text-[#303030]">
+                          <span className="font-semibold">{gbp(unlistedRefund)}</span> · refunded in the Stripe dashboard, or before refund details were recorded
+                        </li>
+                      ) : null}
+                    </ul>
+                  </>
+                ) : null}
               </div>
             </Card>
 

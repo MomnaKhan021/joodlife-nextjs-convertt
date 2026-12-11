@@ -289,12 +289,34 @@ export async function POST(req: NextRequest) {
         // Fires for refunds made anywhere — our admin's Refund button (which
         // has already recorded + emailed) and refunds made directly in the
         // Stripe dashboard. `refunded` is true only once the charge is FULLY
-        // refunded; a partial refund leaves the order untouched.
+        // refunded; a partial refund keeps the order active and only moves
+        // its running `refunded_amount` up to what Stripe has refunded, so a
+        // dashboard refund still shows on the order page. GREATEST() means a
+        // refund our admin route already recorded is never counted twice.
         const charge = event.data.object as {
           payment_intent?: string | null;
           refunded?: boolean;
+          amount_refunded?: number;
         };
-        if (!charge.payment_intent || charge.refunded === false) break;
+        if (!charge.payment_intent) break;
+        const refundedGbp = Math.max(0, Number(charge.amount_refunded ?? 0) || 0) / 100;
+        if (refundedGbp > 0) {
+          try {
+            await drizzle.execute(
+              sql.raw(
+                `UPDATE "orders"
+                 SET refunded_amount = GREATEST(COALESCE(refunded_amount, 0), ${refundedGbp}),
+                     updated_at = now()
+                 WHERE stripe_payment_intent_id = ${esc(charge.payment_intent)}`
+              )
+            );
+          } catch (e) {
+            // Column not added yet (schema repair runs at boot) — the order
+            // status below still matters more than the running total.
+            console.error("[stripe-webhook] could not record refunded amount", e);
+          }
+        }
+        if (charge.refunded === false) break;
         const changed = (await drizzle.execute(
           sql.raw(
             `UPDATE "orders"

@@ -116,6 +116,9 @@ const STATEMENTS: string[] = [
   "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"status\" \"enum_orders_status\" DEFAULT 'pending'::enum_orders_status NOT NULL",
   "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"notes\" varchar",
   "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"admin_comments\" jsonb",
+  // Partial refunds: running total refunded (GBP) + one entry per refund.
+  "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"refunded_amount\" numeric DEFAULT 0",
+  "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"refunds_json\" jsonb",
   "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"hubspot_deal_id\" varchar",
   "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"stripe_payment_intent_id\" varchar",
   "ALTER TABLE \"orders\" ADD COLUMN IF NOT EXISTS \"stripe_session_id\" varchar",
@@ -621,7 +624,8 @@ let ensured = false;
 // never apply the one statement turning it on adds.
 // v49: weight_loss_lander table for the /weight-loss-lander ads page.
 // v50: discounts.first_order_only + discounts.auto_apply.
-const SCHEMA_VERSION = blogCmsEnabled() ? "v50-blog" : "v50";
+// v51: orders.refunded_amount + orders.refunds_json (partial refunds).
+const SCHEMA_VERSION = blogCmsEnabled() ? "v51-blog" : "v51";
 
 export async function ensureFullSchema(payload: Payload): Promise<void> {
   if (ensured) return;
