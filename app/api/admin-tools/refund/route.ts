@@ -107,25 +107,32 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "DB unavailable", detail: String(e) }, { status: 500 });
   }
 
-  // Normally added at boot by ensureFullSchema; repeated here so the first
-  // refund after a deploy never fails on a missing column.
-  try {
-    await drizzle.execute(
-      sql.raw(`ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS refunded_amount numeric DEFAULT 0`),
+  const select = () =>
+    drizzle.execute(
+      sql.raw(
+        `SELECT id, order_number, customer_name, customer_email, items_json,
+                stripe_payment_intent_id, payment_status, payment_method, total_amount,
+                refunded_amount, refunds_json
+         FROM "orders" WHERE id = ${orderId} LIMIT 1`,
+      ),
     );
-    await drizzle.execute(sql.raw(`ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS refunds_json jsonb`));
+  let res: unknown;
+  try {
+    res = await select();
   } catch {
-    /* already there, or no ALTER rights — the SELECT below will tell */
+    // The refund columns are normally added at boot by ensureFullSchema. If
+    // this instance hasn't run that yet, add them now (only then — ALTER
+    // briefly locks the table) and read again.
+    try {
+      await drizzle.execute(
+        sql.raw(`ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS refunded_amount numeric DEFAULT 0`),
+      );
+      await drizzle.execute(sql.raw(`ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS refunds_json jsonb`));
+      res = await select();
+    } catch (e) {
+      return NextResponse.json({ ok: false, error: "Could not read the order", detail: String(e) }, { status: 500 });
+    }
   }
-
-  const res = await drizzle.execute(
-    sql.raw(
-      `SELECT id, order_number, customer_name, customer_email, items_json,
-              stripe_payment_intent_id, payment_status, payment_method, total_amount,
-              refunded_amount, refunds_json
-       FROM "orders" WHERE id = ${orderId} LIMIT 1`,
-    ),
-  );
   const order = rows<Record<string, unknown>>(res)[0];
   if (!order) {
     return bad("Order not found", 404);
